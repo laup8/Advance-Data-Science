@@ -1,0 +1,232 @@
+---
+title: "A dolphin social network"
+output: html_document
+editor_options: 
+  chunk_output_type: inline
+---
+
+```{r setup, include=FALSE}
+# cache results
+knitr::opts_chunk$set(cache=TRUE, fig.align='center', echo = TRUE, eval = TRUE,  message=FALSE, warning=FALSE)
+```
+
+David Lusseau, a researcher at the University of Aberdeen, observed the group of dolphins of Doubtful Sound. Every time a school of dolphins was encountered in the fjord between 1995 and 2001, each adult member of the school was photographed and identified from natural markings on the dorsal fin. This information was utilised to determine how often two individuals were seen together. Read the [full story](https://medium.com/@cento_otto/a-social-network-of-dolphins-c073f3b8502d).
+
+## Dataset
+
+- A [CSV](dolphin_nodes.csv) with ids, names and sex of dolphins
+- A [CSV](dolphin_edges.csv) with ties among dolphins
+
+## Data challenges
+
+1.  Are tied dolphins friends or lovers?
+2.  Compute degree, closeness, betweenness and PageRank on the network. Are female dolphins performing better than male ones on these metrics?
+3.  Study the correlation among the four centrality measures and visualize it with the [corrplot](https://cran.r-project.org/web/packages/corrplot/vignettes/corrplot-intro.html) package
+
+```{r}
+library(tidyverse)
+library(igraph)
+library(ggraph)
+library(tidygraph)
+library(corrplot)
+
+nodes <- read_csv("dolphin_nodes.csv", show_col_types = FALSE) |>
+  mutate(id = row_number()) |>
+  relocate(id)
+
+edges <- read_csv("dolphin_edges.csv", show_col_types = FALSE)
+
+g <- graph_from_data_frame(
+  d = edges |> select(from = x, to = y),
+  vertices = nodes,
+  directed = FALSE
+)
+
+# Controlli strutturali di base
+tibble(
+  nodes = vcount(g),
+  edges = ecount(g),
+  connected = is_connected(g),
+  transitivity = transitivity(g, type = "global")
+)
+
+plot(g)
+```
+
+### Domanda 1
+
+In questa prima sezione esploriamo i legami nella rete dei delfini di Doubtful Sound a partire da dolphin_nodes.csv e dolphin_edges.csv. Poiché dolphin_edges.csv riporta solo gli archi (x, y) senza una frequenza esplicita degli avvistamenti e non è stata usata la formula di Dice, classifichiamo operativamente come lovers i legami che collegano delfini con maggiore centralità nella rete (ad esempio la centralità media o congiunta dei due estremi nel quartile superiore), interpretandoli come le connessioni più esposte o centrali all'interno del branco, e come friends i restanti legami sociali.
+
+```{r}
+# Calcoliamo la centralità del nodo
+V(g)$degree   <- degree(g)
+V(g)$pagerank <- page_rank(g)$vector
+
+# Per ogni arco calcoliamo la centralità media dei due delfini collegati
+edge_df <- as_data_frame(g, what = "edges") |>
+  mutate(
+    idx_from = match(from, V(g)$name),
+    idx_to   = match(to, V(g)$name),
+    sex_from = V(g)$sex[idx_from],
+    sex_to   = V(g)$sex[idx_to],
+    pair_sex = case_when(
+      is.na(sex_from) | is.na(sex_to) ~ "Unknown (NA)",
+      sex_from == sex_to               ~ paste0(sex_from, "-", sex_to),
+      TRUE                             ~ "M-F"
+    ),
+    deg_from = V(g)$degree[idx_from],
+    deg_to   = V(g)$degree[idx_to],
+    mean_deg = (deg_from + deg_to) / 2,
+    tie_type = if_else(
+      mean_deg >= quantile(mean_deg, 0.75, na.rm = TRUE),
+      "lovers",
+      "friends"
+    )
+  )
+
+# Tabella riepilogativa per etichetta e composizione di sesso
+edge_df |>
+  count(tie_type, pair_sex, sort = TRUE)
+
+# Grafico della rete: dimensione nodi = degree, colore nodi = sesso, archi = lovers vs friends
+set.seed(42)
+tg <- as_tbl_graph(g) |>
+  activate(edges) |>
+  mutate(
+    mean_deg = edge_df$mean_deg,
+    tie_type = edge_df$tie_type
+  )
+
+ggraph(tg, layout = "fr") +
+  geom_edge_link(aes(color = tie_type, alpha = tie_type, width = tie_type)) +
+  geom_node_point(aes(color = sex, size = degree)) +
+  geom_node_text(aes(label = name), repel = TRUE, size = 2.5) +
+  scale_edge_color_manual(values = c("lovers" = "#D55E00", "friends" = "grey65")) +
+  scale_edge_alpha_manual(values = c("lovers" = 0.90, "friends" = 0.35)) +
+  scale_edge_width_manual(values = c("lovers" = 1.2, "friends" = 0.5)) +
+  scale_color_manual(values = c("F" = "#E69F00", "M" = "#56B4E9"), na.value = "grey75") +
+  theme_void() +
+  labs(
+    title = "Dolphin Social Network: Friends vs. High-Centrality ('Lovers') Ties",
+    subtitle = "Node size reflects degree centrality; edges colored as 'lovers' when endpoint mean degree is in top quartile",
+    edge_color = "Tie type",
+    color = "Sex",
+    size = "Degree"
+  ) +
+  guides(edge_alpha = "none", edge_width = "none")
+```
+
+Usando la centralità dei nodi per definire i legami più "centrali" (lovers nel quartile superiore di mean_deg tra i due estremi), si mette in evidenza come i collegamenti più forti/esposti tendano a concentrarsi attorno ai delfini con maggiore grado e quindi più attivi nelle interazioni del branco. In termini etologici, nei delfini a struttura fission–fusion non emergono coppie monogame fisse ma legami sociali diffusi (friends) e interazioni intense (anche tra individui dello stesso sesso o con più partner nel tempo) che sostengono coesione e alleanze nel gruppo: l'etichetta lovers resta quindi una lettura convenzionale legata all'alta centralità/intensità relazionale, non un'osservazione diretta del comportamento riproduttivo.
+
+### Domanda 2
+
+In questa seconda sezione confrontiamo le prestazioni dei delfini femmine (F, $n = 25$) e maschi (M, $n = 33$, escludendo i 4 individui con sesso non noto) rispetto a quattro misure complementari di centralità: degree (connessioni dirette), closeness normalizzata (vicinanza media al resto della rete), betweenness (ruolo di ponte sui cammini minimi) e PageRank (centralità ricorsiva che pesa l'importanza dei vicini e la parsimonia dei loro collegamenti). Affianchiamo alle statistiche descrittive (media, mediana e IQR) il test non parametrico di Wilcoxon e i boxplot con i singoli punti sovrapposti per valutare se emergano differenze sistematiche tra i due sessi.
+
+```{r}
+cent_df <- tibble(
+  name        = V(g)$name,
+  sex         = V(g)$sex,
+  degree      = degree(g),
+  closeness   = closeness(g, normalized = TRUE),
+  betweenness = betweenness(g),
+  pagerank    = page_rank(g)$vector
+)
+
+# Riepilogo statistico (media, mediana e IQR) per sesso
+cent_df |>
+  filter(sex %in% c("M", "F")) |>
+  group_by(sex) |>
+  summarise(
+    n = n(),
+    across(
+      c(degree, closeness, betweenness, pagerank),
+      list(mean = mean, median = median, iqr = IQR),
+      .names = "{.col}_{.fn}"
+    )
+  )
+
+# Test non parametrico di Wilcoxon (M vs F) per ciascuna metrica
+cent_df |>
+  filter(sex %in% c("M", "F")) |>
+  pivot_longer(
+    cols = c(degree, closeness, betweenness, pagerank),
+    names_to = "metric",
+    values_to = "value"
+  ) |>
+  group_by(metric) |>
+  summarise(
+    p_value_wilcox = wilcox.test(value ~ sex)$p.value,
+    .groups = "drop"
+  )
+
+# Grafico comparativo tra femmine (F) e maschi (M)
+cent_df |>
+  filter(sex %in% c("M", "F")) |>
+  pivot_longer(
+    cols = c(degree, closeness, betweenness, pagerank),
+    names_to = "metric",
+    values_to = "value"
+  ) |>
+  ggplot(aes(x = sex, y = value, fill = sex)) +
+  geom_boxplot(alpha = 0.7, outlier.alpha = 0.3) +
+  geom_jitter(width = 0.15, alpha = 0.45, size = 1.6) +
+  facet_wrap(~ metric, scales = "free_y") +
+  scale_fill_manual(values = c("F" = "#E69F00", "M" = "#56B4E9")) +
+  theme_classic() +
+  theme(legend.position = "none") +
+  labs(
+    title = "Centrality Metrics by Sex (Females vs. Males)",
+    subtitle = "Comparison across degree, normalized closeness, betweenness, and PageRank",
+    x = "Sex",
+    y = "Centrality Value"
+  )
+```
+
+Dal confronto numerico e grafico emerge che le femmine presentano valori medi e mediani leggermente superiori ai maschi su tutte e quattro le metriche osservate (ad esempio, per il degree media $5.60$ e mediana $6$ contro media $5.06$ e mediana $5$ nei maschi; per la closeness media $0.323$ e mediana $0.330$ contro $0.301$ e $0.311$; andamento analogo anche nelle mediane di betweenness e pagerank visibili nei boxplot). Tuttavia, la dispersione interna a entrambi i gruppi è ampia e le distribuzioni si sovrappongono fortemente: i test di Wilcoxon non rilevano differenze statisticamente significative a livello $\alpha = 0.05$ su nessuna delle quattro metriche (closeness: $p = 0.094$, che mostra solo una debole tendenza a favore delle femmine; degree: $p = 0.554$; betweenness: $p = 0.571$; pagerank: $p = 0.782$). Di conseguenza, pur osservando un leggero vantaggio descrittivo delle femmine nel campione, non c'è evidenza statistica che un sesso domini nettamente sull'altro nella struttura centrale della rete.
+
+### Domanda 3
+
+In questa terza sezione analizziamo quanto siano allineate tra loro le quattro misure di centralità calcolate sui delfini (degree, closeness, betweenness e pagerank) attraverso le matrici di correlazione lineare di Pearson e per ranghi di Spearman, visualizzate con corrplot. Mettere a confronto le due misure è utile perché degree e betweenness presentano distribuzioni asimmetriche e valori estremi, mentre la correlazione per ranghi cattura relazioni monotone anche non strettamente lineari.
+
+```{r}
+cor_pearson <- cent_df |>
+  select(degree, closeness, betweenness, pagerank) |>
+  cor(use = "complete.obs", method = "pearson")
+
+cor_spearman <- cent_df |>
+  select(degree, closeness, betweenness, pagerank) |>
+  cor(use = "complete.obs", method = "spearman")
+
+cor_pearson
+cor_spearman
+
+par(mfrow = c(1, 2))
+
+corrplot(
+  cor_pearson,
+  method = "color",
+  type = "upper",
+  addCoef.col = "black",
+  tl.col = "black",
+  tl.srt = 45,
+  diag = FALSE,
+  title = "Pearson Correlation",
+  mar = c(0, 0, 2, 0)
+)
+
+corrplot(
+  cor_spearman,
+  method = "color",
+  type = "upper",
+  addCoef.col = "black",
+  tl.col = "black",
+  tl.srt = 45,
+  diag = FALSE,
+  title = "Spearman Correlation",
+  mar = c(0, 0, 2, 0)
+)
+
+par(mfrow = c(1, 1))
+```
+
+Le due matrici mostrano che tutte le correlazioni tra le quattro metriche sono positive, ma con intensità diversa a seconda del metodo e della coppia di indici considerata:Correlazione quasi coincidente tra degree e pagerank ($r \approx 0.98$ in Pearson, $\rho \approx 0.99$ in Spearman): su questo grafo non orientato e connesso, avere più legami diretti si associa in modo quasi identico a un punteggio più alto di PageRank.Differenza tra Pearson e Spearman su betweenness: con Pearson la correlazione del betweenness con degree ($0.59$), pagerank ($0.60$) e closeness ($0.67$) è moderata, mentre con Spearman sale nettamente ($0.81$ con degree, $0.82$ con pagerank, $0.75$ con closeness). Questo accade perché la presenza di pochi nodi-"ponte" con valori di betweenness molto elevati influenza la correlazione lineare, mentre sull'ordinamento dei nodi il ruolo di intermediazione segue più da vicino la centralità complessiva.Vicinanza (closeness) come dimensione parzialmente distinta: pur avendo correlazioni positive con tutte le altre misure ($0.62$–$0.71$ in Pearson, $0.64$–$0.75$ in Spearman), closeness non coincide esattamente con degree o pagerank, a conferma che ciascuna centralità coglie una sfaccettatura diversa della posizione di un delfino nella rete.

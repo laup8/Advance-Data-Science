@@ -1,0 +1,242 @@
+---
+title: "European natural gas pipeline network"
+output: html_document
+editor_options: 
+  chunk_output_type: inline
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(cache = TRUE, echo = TRUE, eval = TRUE, warning = FALSE, message = FALSE)
+```
+
+We work on the European natural gas pipeline network. Data comes from the website of the [International Energy Agency](https://www.iea.org). The network is depicted here: [European natural gas pipeline network](iea.png). The nodes of the gas network are countries and the edges are undirected pipes weighted with cumulative gas flow.
+
+## Dataset
+
+XML encoding of the gas network: [gas.xml](gas.xml)
+
+## Data challenges
+
+1.  On the gas network, compute and compare Katz centrality and power.
+2.  In particular, identify powerful contries that are not central and central countries that are not powerful.
+3.  Moreover, plot the network with node size proportional to power and centrality and edge width proportional to gas flow.
+
+### Soluzione
+
+```{r}
+library(tidyverse)
+library(xml2)
+library(igraph)
+library(ggraph)
+library(tidygraph)
+
+doc <- read_xml("gas.xml")
+ns  <- c(d = "http://graphml.graphdrawing.org/xmlns")
+
+node_elems <- xml_find_all(doc, "//d:node", ns)
+nodes <- tibble(
+  id         = xml_attr(node_elems, "id"),
+  name       = xml_text(xml_find_first(node_elems, ".//d:data[@key='v_name']", ns)),
+  short_name = xml_text(xml_find_first(node_elems, ".//d:data[@key='v_short_name']", ns))
+)
+
+edge_elems <- xml_find_all(doc, "//d:edge", ns)
+id_to_name <- setNames(nodes$name, nodes$id)
+
+edges <- tibble(
+  from_id = xml_attr(edge_elems, "source"),
+  to_id   = xml_attr(edge_elems, "target"),
+  weight  = as.numeric(xml_text(xml_find_first(edge_elems, ".//d:data[@key='e_weight']", ns)))
+) |>
+  mutate(
+    from = id_to_name[from_id],
+    to   = id_to_name[to_id]
+  ) |>
+  select(from, to, weight)
+
+# Riordiniamo 'nodes' in modo che 'name' sia la prima colonna (usata da igraph come nome del vertice)
+vertices_df <- nodes |>
+  select(name, short_name, id)
+
+g <- graph_from_data_frame(
+  d = edges,
+  vertices = vertices_df,
+  directed = FALSE
+)
+
+tibble(
+  n_nodes      = vcount(g),
+  n_edges      = ecount(g),
+  is_connected = is_connected(g),
+  total_weight = sum(E(g)$weight)
+)
+```
+
+### Domanda 1: Katz Centrality e Power
+
+Come visto nelle lezioni sulle centralità ricorsive e sul power, la Katz centrality ($c = (I - \alpha A)^{-1}\mathbf{1}$, con $\alpha < 1/\lambda_1$ per garantire convergenza e non-negatività tramite lo spettro di $A$) cattura l'esposizione complessiva ai flussi diretti e indiretti attraverso cammini pesati. Il Power, calcolato tramite la relazione inversa sui vicini ($p_i = \sum_j A_{ij}/p_j$ con stabilizzazione numerica), ribalta la prospettiva: un nodo acquista potere quando i suoi partner hanno scarsa forza/autonomia relativa, trasformando il legame in una forma di asimmetria o dipendenza strutturale.
+
+```{r}
+A <- as_adjacency_matrix(g, attr = "weight", sparse = FALSE)
+A[is.na(A)] <- 0
+
+# Autovalore dominante e fattore di attenuazione alpha (< 1 / lambda_1)
+eigenvalues <- eigen(
+  A, symmetric = TRUE, only.values = TRUE
+)$values
+
+lambda_1 <- max(eigenvalues)
+
+if (!is.finite(lambda_1) || lambda_1 <= 0) {
+  stop("La matrice di adiacenza non consente il calcolo della Katz centrality.")
+}
+
+alpha <- 0.85 / lambda_1
+
+katz_raw <- as.vector(solve(diag(nrow(A)) - alpha * A) %*% rep(1, nrow(A)))
+
+compute_power <- function(A, tol = 1e-10, max_iter = 2000) {
+  A <- as.matrix(A)
+  A[is.na(A)] <- 0
+  if (max(A) == 0) return(rep(1 / nrow(A), nrow(A)))
+
+  A_scaled <- A / max(A)
+  n <- nrow(A_scaled)
+  p <- rep(1 / n, n)
+
+  for (iter in seq_len(max_iter)) {
+    inv_p <- 1 / pmax(p, .Machine$double.eps)
+    p_new <- as.vector(A_scaled %*% inv_p)
+
+    if (any(!is.finite(p_new))) {
+      p_new <- rep(1 / n, n)
+    } else {
+      s <- sum(p_new)
+      p_new <- if (!is.finite(s) || s == 0) rep(1 / n, n) else p_new / s
+    }
+
+    diff_val <- max(abs(p_new - p), na.rm = TRUE)
+    p <- p_new
+    if (is.finite(diff_val) && diff_val < tol) break
+  }
+  p
+}
+
+power_raw <- compute_power(A)
+
+df_metrics <- tibble(
+  country    = V(g)$name,
+  short_name = V(g)$short_name,
+  strength   = strength(g, weights = E(g)$weight),
+  katz       = katz_raw / sum(katz_raw),
+  power      = power_raw / sum(power_raw)
+) |>
+  mutate(
+    rank_katz  = min_rank(desc(katz)),
+    rank_power = min_rank(desc(power)),
+    diff_rank  = rank_katz - rank_power
+  )
+
+df_metrics |>
+  arrange(rank_katz) |>
+  print(n = Inf)
+```
+
+Sulla rete pesata dei flussi di gas (41 paesi, 68 archi), la Katz centrality premia i grandi snodi centrali e ben collegati della rete europea: in testa troviamo Germany (DE, katz = 0.118, strength = 63.6, rank Katz 1), Netherlands (NL, 0.0856, rank 2), Czech Republic (CZ, 0.0812, rank 3), Belgium (BE, 0.0616, rank 4) e Norway (NO, 0.0505, rank 5). Al contrario, il Power si concentra fortemente su pochi paesi con elevata leva sui propri vicini — in particolare Turkey (TR, power = 0.453, rank Power 1 contro rank Katz 21), Spain (ES, power = 0.420, rank Power 2 contro rank Katz 20) e Bulgaria (BG, power = 0.0887, rank Power 3 contro rank Katz 23), seguiti da Russia (RU, power = 0.0362, rank Power 4) e Italy (IT, power = 0.000900, rank Power 5). La fortissima asimmetria di power (dove TR ed ES superano 0.42 mentre la maggior parte dei nodi ha valori molto più bassi) spiega anche perché il confronto grafico diretto richieda la scala logaritmica.
+
+### Doamnda 2: Paesi potenti ma non centrali vs Paesi centrali ma non potenti
+
+```{r}
+# Più potenti che centrali
+df_metrics |>
+  arrange(desc(diff_rank)) |>
+  select(country, short_name, katz, power, rank_katz, rank_power, diff_rank) |>
+  head(5)
+
+# Più centrali che potenti
+df_metrics |>
+  arrange(diff_rank) |>
+  select(country, short_name, katz, power, rank_katz, rank_power, diff_rank) |>
+  head(5)
+
+# Visualizzazione corretta Katz vs. Power con Scala Logaritmica per sbrogliare il cluster
+ggplot(df_metrics, aes(x = katz, y = power, label = short_name)) +
+  # Diagonale di riferimento per log-scale
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "grey50") +
+  # I punti colorati in base al Rank Diff (un valore positivo indica più Power che Katz)
+  geom_point(aes(color = diff_rank), size = 3, alpha = 0.95) +
+  # ggrepel per evitare sovrapposizioni, con un po' di spinta per i nomi in basso
+  ggrepel::geom_text_repel(
+    size = 3.2, 
+    max.overlaps = 50, 
+    box.padding = 0.35, 
+    point.padding = 0.3,
+    segment.color = 'grey80',
+    segment.size = 0.3
+  ) +
+  # Scala logaritmica per separare i 39 paesi fitti in basso da TR ed ES
+  scale_x_log10(breaks = c(0.001, 0.005, 0.01, 0.05, 0.1, 0.2)) +
+  scale_y_log10(breaks = c(0.001, 0.005, 0.01, 0.05, 0.1, 0.2, 0.4)) +
+  scale_color_gradient2(
+    low = "#0072B2", 
+    mid = "grey75", 
+    high = "#D55E00", 
+    midpoint = 0,
+    name = "Differenza\ndi Rank\n(Katz - Power)"
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(
+    panel.grid.minor = element_blank(),
+    plot.title = element_text(face = "bold", size = 14),
+    plot.subtitle = element_text(size = 10, color = "grey40")
+  ) +
+  labs(
+    title = "Katz Centrality vs. Power (European Natural Gas Network)",
+    subtitle = "Scala logaritmica: sopra la diagonale (Arancio) paesi potenti, sotto (Blu) paesi centrali",
+    x = "Normalized Katz Centrality (log10)",
+    y = "Normalized Power (log10)"
+  )
+```
+
+Il confronto tra le classifiche (diff_rank = rank_katz - rank_power) e lo scatter plot in scala logaritmica evidenziano due gruppi strutturalmente opposti nella rete europea del gas: Paesi più potenti che centrali (diff_rank \> 0): osservando la differenza di rango emergono Slovenia (SI: rank Katz 33 vs. rank Power 12, diff_rank = +21), Turkey (TR: 21 vs. 1, +20), Bulgaria (BG: 23 vs. 3, +20), Spain (ES: 20 vs. 2, +18) e Latvia (LV: 22 vs. 6, +16). In particolare, Turkey (power = 0.453), Spain (0.420) e Bulgaria (0.0887) combinano un salto netto di graduatoria con i valori assoluti più elevati della rete (posizionandosi sopra la diagonale di parità insieme a Russia, RU), poiché fungono da nodi di snodo/alimentazione verso paesi con poche rotte alternative (IR e GE per la Turchia; PT e MA per la Spagna; MK per la Bulgaria). Slovenia (SI) e Latvia (LV), pur restando su valori assoluti contenuti, guadagnano molte posizioni nel ranking del power rispetto alla loro bassa centralità globale perché collegate a vicini poco connessi.\
+Paesi più centrali che potenti (diff_rank \< 0): il divario negativo più marcato riguarda Netherlands (NL: rank Katz 2 vs. rank Power 20, diff_rank = -18), Austria (AT: 8 vs. 24, -16), Czech Republic (CZ: 3 vs. 19, -16), Ukraine (UA: 12 vs. 25, -13) e Norway (NO: 5 vs. 18, -13), oltre a Germany (DE: 1 vs. 13, -12) e Belgium (BE: 4 vs. 15, -11). Si tratta dei grandi hub e corridoi di transito dell'Europa centrale e occidentale: hanno una Katz centrality altissima perché partecipano a flussi ingenti con partner a loro volta molto centrali, ma il loro Power relativo è molto basso perché operano in una maglia ridondante in cui i vicini dispongono di molteplici connessioni alternative.
+
+### Domanda 3: Visualizzazione della rete
+
+Fissando lo stesso layout (set.seed(42)) e lo spessore degli archi proporzionale a weight, il confronto diretto mostra come cambiare metrica per la dimensione dei nodi sposti il focus visivo: con la Katz centrality emergono gli hub più integrati nei flussi complessivi della rete, mentre con il Power risaltano i nodi con maggiore leva relativa sui partner meno autonomi, mentre gli archi più spessi evidenziano i corridoi principali del flusso di gas.
+
+```{r}
+V(g)$katz  <- df_metrics$katz
+V(g)$power <- df_metrics$power
+
+tg <- as_tbl_graph(g)
+set.seed(42)
+layout_coords <- create_layout(tg, layout = "fr")
+
+# 1. Dimensione nodi = Katz centrality, spessore archi = gas flow
+ggraph(layout_coords) +
+  geom_edge_link(aes(width = weight), color = "grey60", alpha = 0.65) +
+  geom_node_point(aes(size = katz), color = "#0072B2", alpha = 0.85) +
+  geom_node_text(aes(label = short_name), repel = TRUE, size = 2.8, max.overlaps = Inf) +
+  scale_edge_width(range = c(0.3, 3.5), name = "Gas Flow") +
+  scale_size_continuous(range = c(2, 11), name = "Katz Centrality") +
+  theme_void() +
+  labs(
+    title = "Gas Network: Node Size = Katz Centrality, Edge Width = Gas Flow"
+  )
+
+# 2. Dimensione nodi = Power, spessore archi = gas flow
+ggraph(layout_coords) +
+  geom_edge_link(aes(width = weight), color = "grey60", alpha = 0.65) +
+  geom_node_point(aes(size = power), color = "#D55E00", alpha = 0.85) +
+  geom_node_text(aes(label = short_name), repel = TRUE, size = 2.8, max.overlaps = Inf) +
+  scale_edge_width(range = c(0.3, 3.5), name = "Gas Flow") +
+  scale_size_continuous(range = c(2, 11), name = "Power") +
+  theme_void() +
+  labs(
+    title = "Gas Network: Node Size = Power, Edge Width = Gas Flow"
+  )
+```
+
+Mantenendo fisse le coordinate dei nodi e proporzionando lo spessore degli archi al flusso cumulativo di gas (weight), il confronto tra i due grafi rende visiva la differenza tra posizione centrale nei flussi e potere contrattuale sui vicini: Nel grafico con dimensione = Katz centrality: i nodi più grandi si concentrano nel cuore della rete e lungo i corridoi a maggiore flusso (DE, NL, CZ, BE, NO, SK, AT, FR, UA), dove i gasdotti più spessi collegano snodi fortemente integrati tra loro.\
+Nel grafico con dimensione = Power: i nodi più grandi diventano TR, ES e BG (seguiti in misura minore da RU), mentre il nucleo centrale europeo appare ridotto: questo accade perché TR, ES e BG hanno legami verso partner con poche alternative di connessione (come IR/GE per TR, PT/MA per ES, o MK per BG), mentre i grandi hub centrali operano in una maglia fitta di rotte alternative che ne riduce la leva unilaterale.
